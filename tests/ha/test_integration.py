@@ -346,13 +346,17 @@ async def test_real_entry_platforms_recording_events_and_reload(
         await entry.runtime_data._startup_task
         assert entry.runtime_data.recordings.recording_source == recording_source
         coordinator = entry.runtime_data
-        with patch.object(type(hass.config_entries), "async_reload", new_callable=AsyncMock) as reload:
+        with patch.object(
+            type(hass.config_entries), "async_reload", new_callable=AsyncMock
+        ) as reload:
             await coordinator._save_auth({**entry.data, "access_token": "refreshed"})
             await hass.async_block_till_done()
             assert entry.data["access_token"] == "refreshed"
             reload.assert_not_awaited()
 
-            hass.config_entries.async_update_entry(entry, options={**entry.options, "motion_timeout": 45})
+            hass.config_entries.async_update_entry(
+                entry, options={**entry.options, "motion_timeout": 45}
+            )
             await hass.async_block_till_done()
             reload.assert_awaited_once_with(entry.entry_id)
 

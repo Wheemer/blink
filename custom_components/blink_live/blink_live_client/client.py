@@ -619,7 +619,7 @@ class BlinkClient:
     async def _cloud_clips(self, since: str | None) -> list[Clip]:
         clips = {}
         pages = set()
-        for page in range(100):
+        for page in range(1, 101):
             query = urlencode({"since": since or "1970-01-01T00:00:00+00:00", "page": page})
             data = await self.request(
                 "GET", f"/api/v1/accounts/{self.account_id}/media/changed?{query}"
@@ -640,7 +640,8 @@ class BlinkClient:
                 if row.get("deleted") or not row.get("media"):
                     continue
                 network = int(remote_id(row["network_id"]))
-                camera_id = int(remote_id(row["camera_id"]))
+                device_id = row.get("camera_id", row.get("device_id", row.get("deviceId")))
+                camera_id = int(remote_id(device_id))
                 candidates = [
                     d
                     for d in self.devices.values()

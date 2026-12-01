@@ -29,6 +29,8 @@ async def test_cloud_pagination_attribution_deleted_and_observations(device):
     async with aiohttp.ClientSession() as session:
         client = BlinkClient(session, {"account_id": 1, "tier": "prod"})
         client.devices = {device.key: device}
+        device_id_row = media_row(id=8, device_id=3)
+        del device_id_row["camera_id"]
         client.request = AsyncMock(
             side_effect=[
                 {
@@ -38,7 +40,7 @@ async def test_cloud_pagination_attribution_deleted_and_observations(device):
                         media_row(id=7, camera_id=999),
                     ]
                 },
-                {"media": [media_row(id=8)]},
+                {"media": [device_id_row]},
                 {"media": []},
             ]
         )
@@ -54,9 +56,9 @@ async def test_cloud_pagination_attribution_deleted_and_observations(device):
         calls = client.request.call_args_list
         assert all(call.args[0] == "GET" for call in calls)
         assert [parse_qs(urlsplit(call.args[1]).query)["page"] for call in calls] == [
-            ["0"],
             ["1"],
             ["2"],
+            ["3"],
         ]
         assert len(observations) == 2
 

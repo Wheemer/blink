@@ -175,10 +175,12 @@ class LiveSession:
             self.failure = "Live view reached its duration limit"
         except BlinkError as error:
             self.failure = str(error)
-        except Exception:
-            # No raw exception interpolation: nested codec/TLS exceptions can contain URLs.
+        except Exception as error:
+            # Exception messages can contain signed media URLs.
             self.failure = "Live view ended, failed, or reached its duration limit"
-            _LOGGER.debug("Blink live-view session ended")
+            causes = error.exceptions if isinstance(error, ExceptionGroup) else (error,)
+            _LOGGER.debug("Blink live-view session ended: %s",
+                          ", ".join(type(cause).__name__ for cause in causes))
         finally:
             try:
                 if process:
