@@ -143,17 +143,20 @@ async def async_setup_entry(hass, entry):
         await coordinator.close()
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         raise
-    entry.async_on_unload(entry.add_update_listener(_options_updated))
+    loaded_options = dict(entry.options)
+
+    async def reload_on_options_change(hass, entry):
+        # Refreshing credentials updates entry.data and also calls update listeners.
+        if entry.options != loaded_options:
+            await hass.config_entries.async_reload(entry.entry_id)
+
+    entry.async_on_unload(entry.add_update_listener(reload_on_options_change))
 
     async def stop(event):
         await coordinator.close()
 
     entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop))
     return True
-
-
-async def _options_updated(hass, entry):
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass, entry):
