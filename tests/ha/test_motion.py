@@ -532,7 +532,13 @@ async def test_opt_in_push_routing_status_and_reload(hass, motion_setup, device,
     hass.bus.async_listen("blink_live_motion_detected", lambda event: motions.append(event.data))
 
     def push(kind, identity):
-        payload = {"event_type": kind, "category": "media", "camera_id": str(device.id)}
+        payload = {
+            "event_type": kind,
+            "category": "media",
+            "camera": str(device.id),
+            "network": str(device.network_id),
+            "target": device.kind,
+        }
         return fields(
             blob(9, identity)
             + number(18, int(time.time() * 1000))
@@ -1032,3 +1038,21 @@ async def test_system_arm_switches_isolate_networks_and_read_state(hass, motion_
     # Reload observes Blink's state, without restoring the previous on state.
     assert hass.states.get(home).state == "off"
     assert hass.states.get(garage).state == "on"
+
+
+async def test_passive_snapshot_refreshes_stable_url(motion_setup, device):
+    entry, _, _, _, _ = motion_setup
+    coordinator = entry.runtime_data
+    saved = replace(device, thumbnail="/stable/thumbnail.jpg", thumbnail_timestamp=1792843200)
+    coordinator.client.devices[device.key] = saved
+    coordinator.client.resource = AsyncMock(side_effect=[b"\xff\xd8old", b"\xff\xd8new"])
+    await coordinator._refresh_snapshots()
+    await coordinator._refresh_snapshots()
+    assert coordinator.snapshots[device.key] == b"\xff\xd8old"
+    coordinator.client.devices[device.key] = replace(saved, thumbnail_timestamp=1792843201)
+    await coordinator._refresh_snapshots()
+    assert coordinator.snapshots[device.key] == b"\xff\xd8new"
+    coordinator.client.devices[device.key] = saved
+    await coordinator._refresh_snapshots()
+    assert coordinator.client.resource.await_count == 2
+    assert coordinator.snapshots[device.key] == b"\xff\xd8new"

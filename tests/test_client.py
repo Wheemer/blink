@@ -240,20 +240,21 @@ async def test_usb_does_not_replay_ambiguous_or_auth_failed_commands(error):
         assert client.request.await_count == 1
 
 
-async def test_liveview_starts_without_waiting_for_command(device, monkeypatch):
+@pytest.mark.parametrize(
+    ("kind", "version", "group"),
+    [("camera", "v6", "cameras"), ("owl", "v2", "owls"), ("doorbell", "v2", "doorbells")],
+)
+async def test_liveview_matches_apk_request(device, kind, version, group):
     async with aiohttp.ClientSession() as session:
         client = BlinkClient(session, state())
-        calls = []
-
-        async def request(method, path, body):
-            calls.append((method, path, body))
-            return {"server": "immis://example.immedia-semi.com/live/abc?client_id=1", "id": 5}
-
-        monkeypatch.setattr(client, "request", request)
-        response = await client.liveview(device)
-        assert response["id"] == 5
-        assert len(calls) == 1
-        assert "/v2/accounts/1/networks/2/doorbells/3/liveview" in calls[0][1]
+        reply = {"server": "rtsps://example.immedia-semi.com/session", "id": 5}
+        client.request = AsyncMock(return_value=reply)
+        assert await client.liveview(replace(device, kind=kind, serial="")) == reply
+        client.request.assert_awaited_once_with(
+            "POST",
+            f"/api/{version}/accounts/1/networks/2/{group}/3/liveview",
+            {"intent": "liveview", "motion_event_start_time": None},
+        )
 
 
 @pytest.mark.parametrize(
@@ -358,3 +359,57 @@ async def test_usb_download_rejects_removed_clip(module, clip):
         client._clips = AsyncMock(return_value=[])
         with pytest.raises(BlinkError, match="no longer available"):
             await anext(client.clip_chunks(clip))
+
+
+async def test_discovery_accepts_nullable_apk_device_groups():
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, state())
+        client.request = AsyncMock(return_value={
+            "networks": [{"id": 2, "armed": True}],
+            "cameras": [{"id": 3, "network_id": 2, "name": "Outdoor"}],
+            "owls": None,
+            "doorbells": None,
+            "sync_modules": None,
+        })
+        await client.discover()
+        assert [device.name for device in client.devices.values()] == ["Outdoor"]
+        assert client.networks[2].armed is True
+        assert client.modules == {}
+
+
+async def test_malformed_discovery_preserves_last_complete_inventory(device, module):
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, state())
+        client.devices = {device.key: device}
+        client.modules = {module.id: module}
+        client.request = AsyncMock(return_value={"sync_modules": {"bad": "shape"}})
+        with pytest.raises(BlinkError, match="Invalid Blink discovery sync_modules list"):
+            await client.discover()
+        assert client.devices == {device.key: device}
+        assert client.modules == {module.id: module}
+
+
+async def test_apk_command_pending_and_numeric_completion(monkeypatch):
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, state())
+        client.command = AsyncMock(side_effect=[
+            {"complete": False, "status": 1},
+            {"complete": True, "status": 0},
+        ])
+        monkeypatch.setattr("blink_live_client.client.asyncio.sleep", AsyncMock())
+        await client.wait_command(2, 7)
+        assert client.command.await_count == 2
+
+
+async def test_failed_apk_snapshot_command_never_downloads_a_thumbnail(device):
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, state())
+        client.devices = {device.key: device}
+        client.request = AsyncMock(return_value={"id": 7})
+        client.command = AsyncMock(return_value={"complete": True, "status": 1})
+        client.discover = AsyncMock()
+        client.resource = AsyncMock()
+        with pytest.raises(BlinkError, match="command failed"):
+            await client.capture_snapshot(device)
+        client.discover.assert_not_awaited()
+        client.resource.assert_not_awaited()

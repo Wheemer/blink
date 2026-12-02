@@ -30,7 +30,9 @@ class BlinkLiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if self.client is None:
             initial = {}
             if self.source == config_entries.SOURCE_REAUTH:
-                initial["hardware_id"] = self._get_reauth_entry().data["hardware_id"]
+                hardware_id = self._get_reauth_entry().data.get("hardware_id")
+                if isinstance(hardware_id, str) and hardware_id:
+                    initial["hardware_id"] = hardware_id
             self.client = BlinkClient(async_get_clientsession(self.hass), initial)
         if self.authorization_url is None:
             self.authorization_url = self.client.auth.begin_login()

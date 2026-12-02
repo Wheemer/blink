@@ -17,6 +17,7 @@ class Device:
     online: bool = True
     motion_enabled: bool | None = None
     network_armed: bool | None = None
+    thumbnail_timestamp: str | int | None = None
 
     @property
     def key(self) -> str:

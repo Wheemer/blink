@@ -5,6 +5,7 @@ import copy
 import hashlib
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -74,6 +75,7 @@ def message(event="button_press", *, identity="push-1", **overrides):
         ({"category": "media", "event_type": "pir"}, "camera_motion"),
         ({"category": "media", "event_type": "cv_motion"}, "camera_motion"),
         ({"category": "motion", "event_type": "cloud_motion"}, "camera_motion"),
+        ({"event_type": "cloud_motion"}, "camera_motion"),
         ({"category": "motion", "event_type": "cam2sm_motion"}, "camera_motion"),
         ({"category": "media", "event_type": "unknown"}, None),
         ({"category": [], "event_type": "pir"}, None),
@@ -98,6 +100,18 @@ def test_device_mapping_is_unambiguous_and_account_scoped(receiver, device):
     duplicate = replace(duplicate, name="Other")
     client.devices[duplicate.key] = duplicate
     assert resolve_device(client, {"camera_name": device.name}) == device
+
+
+def test_apk_camera_target_disambiguates_overlapping_ids(receiver, device):
+    owl = replace(device, kind="owl")
+    receiver.client.devices[owl.key] = owl
+    payload = {"camera": str(device.id), "network": str(device.network_id)}
+    assert resolve_device(receiver.client, {**payload, "target": "owl"}) == owl
+    assert resolve_device(receiver.client, {**payload, "target": "doorbell"}) == device
+    assert resolve_device(receiver.client, {**payload, "target": "sync_module"}) is None
+    assert resolve_device(receiver.client, {**payload, "network": "999"}) is None
+    assert resolve_device(receiver.client, {**payload, "camera_id": "999"}) is None
+
 
 
 async def test_checkpoint_precedes_dispatch_and_dedup_survives_restart(receiver, device):
@@ -315,7 +329,17 @@ async def test_blink_client_prefers_verified_id_from_initialization(server, clie
             (request.method, request.path, await request.json() if request.can_read_body else {})
         )
         if request.path.endswith("homescreen"):
-            return web.json_response({}, headers={"Client-Id": client_id})
+            return web.json_response(
+                {
+                    "networks": [{"id": 2, "name": "Network", "armed": True}],
+                    "sync_modules": [{"id": 3, "network_id": 2}],
+                    "cameras": [
+                        {"id": i, "network_id": 2, "name": f"Outdoor {i}"}
+                        for i in range(10, 15)
+                    ],
+                },
+                headers={"Client-Id": client_id},
+            )
         if request.path == "/api/v2/users/info":
             return web.json_response({"account_id": 1, "client_id": 77})
         assert request.headers["Client-Id"] == "77"
@@ -340,6 +364,8 @@ async def test_blink_client_prefers_verified_id_from_initialization(server, clie
             },
         )
         await client.initialize()
+        assert len(client.devices) == 5
+        assert set(client.modules) == {3}
         await client.associate_push_token("own-fcm-token")
         await client.acknowledge_push(
             {
@@ -564,3 +590,30 @@ async def test_registration_http_rejects_redirect_and_oversized_responses(server
         with pytest.raises(BlinkError):
             await registration._post(root)
     assert calls == ["/"]
+
+@pytest.mark.parametrize("event", ["button_press", "pir"])
+async def test_repeat_blink_notification_with_new_delivery_id_is_not_replayed(
+    receiver, event
+):
+    await receiver._message(message(event, identity="delivery-a", unique_id="same-blink-id"))
+    receiver.on_event.assert_called_once()
+    restarted = PushReceiver(
+        receiver.client, copy.deepcopy(receiver.state), AsyncMock(), MagicMock(), MagicMock()
+    )
+    await restarted._message(message(event, identity="delivery-b", unique_id="same-blink-id"))
+    restarted.on_event.assert_not_called()
+    assert restarted.state["persistent_ids"] == ["delivery-a", "delivery-b"]
+    await restarted._message(message(event, identity="delivery-c", unique_id="new-blink-id"))
+    restarted.on_event.assert_called_once()
+
+@pytest.mark.parametrize("event", ["button_press", "pir"])
+async def test_fresh_envelope_cannot_replay_old_blink_event(receiver, event):
+    occurred = datetime.fromtimestamp(time.time() - 300, UTC).isoformat()
+    await receiver._message(message(event, created_at=occurred))
+    receiver.on_event.assert_not_called()
+
+
+async def test_motion_delivers_blink_occurrence_time(receiver):
+    occurred = datetime.fromtimestamp(time.time() - 10, UTC).isoformat()
+    await receiver._message(message("pir", created_at=occurred))
+    assert receiver.on_event.call_args.args[-1] == occurred

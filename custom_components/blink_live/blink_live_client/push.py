@@ -54,7 +54,7 @@ def payload_fields(message: dict) -> dict:
 
 
 def classify(payload: dict) -> str | None:
-    category = payload.get("category", "")
+    category = payload.get("category", "motion")
     event_type = payload.get("event_type", "")
     if not isinstance(category, str) or not isinstance(event_type, str):
         return None
@@ -84,6 +84,8 @@ def resolve_device_result(client, payload: dict):
     devices = list(client.devices.values())
     for field, attribute in (
         ("network_id", "network_id"),
+        ("network", "network_id"),
+        ("camera", "id"),
         ("camera_id", "id"),
         ("device_id", "id"),
     ):
@@ -91,7 +93,13 @@ def resolve_device_result(client, payload: dict):
             devices = [d for d in devices if str(getattr(d, attribute)) == str(payload[field])]
     if "serial" in payload:
         devices = [d for d in devices if d.serial == payload["serial"]]
-    if not any(key in payload for key in ("camera_id", "device_id", "serial")):
+    # The Android app routes its camera field in the namespace named by target.
+    if "camera" in payload and "target" in payload:
+        target = payload["target"]
+        if target not in ("camera", "owl", "doorbell"):
+            return None, "unsupported_device_target"
+        devices = [d for d in devices if d.kind == target]
+    if not any(key in payload for key in ("camera", "camera_id", "device_id", "serial")):
         name = payload.get("camera_name")
         if not isinstance(name, str) or not name:
             return None, "missing_device_identity"
@@ -319,20 +327,26 @@ class PushReceiver:
         # Development-only observer runs before identity checks, deduplication,
         # classification and matching. HA does not install one or retain raw data.
         self._observe("notification_received", message=message, payload=payload)
-        identity = string(message, 9) or string(message, 2) or payload.get("unique_id")
-        if not isinstance(identity, str) or not identity or len(identity) > 4096:
+        persistent_id = string(message, 9)
+        delivery_id = persistent_id or string(message, 2)
+        notification_id = payload.get("unique_id")
+        account = str(self.client.account_id)
+        if (
+            isinstance(notification_id, str) and 0 < len(notification_id) <= 4096
+            and str(payload.get("account_id", account)) == account
+        ):
+            identity = f"blink:{self.client.account_id}:{notification_id}"
+        else:
+            identity = delivery_id
+        if not identity or len(delivery_id) > 4096:
             self.rejected_events += 1
             self._decision(payload, None, "invalid_event_identity")
             return
         event_id = hashlib.sha256(identity.encode()).hexdigest()
         recent = self.state.get("event_ids", [])
-        duplicate = event_id in recent
-        persistent_id = string(message, 9)
-        if len(persistent_id) > 4096:
-            self.rejected_events += 1
-            self._decision(payload, event_id, "invalid_event_identity")
-            return
         ids = self.state.get("persistent_ids", [])
+        legacy_id = hashlib.sha256(delivery_id.encode()).hexdigest() if delivery_id else None
+        duplicate = event_id in recent or legacy_id in recent or persistent_id in ids
         # Work on a copy so failed persistence cannot suppress a redelivery.
         updated = {
             **self.state,
@@ -341,7 +355,7 @@ class PushReceiver:
                 dict.fromkeys([*ids, *([persistent_id] if persistent_id else [])])
             )[-MAX_RECENT:],
         }
-        if not duplicate or (persistent_id and persistent_id not in ids):
+        if event_id not in recent or (persistent_id and persistent_id not in ids):
             try:
                 await self.save(updated)
             except (OSError, ValueError):
@@ -361,12 +375,12 @@ class PushReceiver:
             return
         now = time.time()
         sent = integer(message, 18) / 1000
-        occurred_at = None
-        if not sent and isinstance(payload.get("created_at"), str):
+        occurred = 0.0
+        if isinstance(payload.get("created_at"), str):
             try:
                 parsed = datetime.fromisoformat(payload["created_at"].replace("Z", "+00:00"))
                 if parsed.tzinfo:
-                    sent = parsed.timestamp()
+                    occurred = parsed.timestamp()
             except ValueError:
                 pass
         classification = classify(payload)
@@ -382,17 +396,17 @@ class PushReceiver:
             reason = "unknown_event_type"
         elif device is None:
             reason = match_reason
-        elif not sent:
+        elif not (occurred or sent):
             reason = "missing_timestamp"
-        elif now - sent > MAX_EVENT_AGE:
+        elif any(now - stamp > MAX_EVENT_AGE for stamp in (occurred, sent) if stamp):
             reason = "stale"
-        elif now - sent < -30:
+        elif any(stamp - now > 30 for stamp in (occurred, sent) if stamp):
             reason = "future_timestamp"
         self._decision(payload, event_id, reason, device)
         if reason != "accepted":
             self.rejected_events += 1
             return
-        occurred_at = datetime.fromtimestamp(sent, UTC).isoformat()
+        occurred_at = datetime.fromtimestamp(occurred or sent, UTC).isoformat()
         self.last_received_at = datetime.fromtimestamp(now, UTC).isoformat()
         self.accepted_events += 1
         self.on_event(classification, device.key, event_id, occurred_at)

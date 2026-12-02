@@ -71,7 +71,7 @@ def destination(url: str) -> tuple[str, int, str]:
         raise BlinkError("Unsupported or invalid Blink live-view destination") from None
 
 
-def auth_header(serial: str, client: int, connection: str) -> bytes:
+def auth_header(serial: str, client: int, connection: str, token: str = "") -> bytes:
     if not 1 <= len(serial.encode()) <= 16:
         raise BlinkError("Invalid camera serial for IMMIS")
     return struct.pack(
@@ -83,7 +83,7 @@ def auth_header(serial: str, client: int, connection: str) -> bytes:
         1,
         8,
         64,
-        bytes(64),
+        token.encode("utf-8")[:64],
         16,
         connection.encode(),
         1,
@@ -98,15 +98,16 @@ def tls_context() -> ssl.SSLContext:
 
 
 class ImmisStream:
-    def __init__(self, url: str, serial: str) -> None:
+    def __init__(self, url: str, serial: str, token: str = "") -> None:
         self.host, self.client, self.connection = destination(url)
+        # Validate the IMMIS-only credential before opening the relay connection.
+        self._auth_header = auth_header(serial, self.client, self.connection, token)
         try:
             ipaddress.IPv4Address(self.host)
         except ipaddress.AddressValueError:
             self.servername = self.host
         else:
             self.servername = IPV4_TLS_IDENTITY
-        self.serial = serial
         self.writer: asyncio.StreamWriter | None = None
         self._keepalive_task: asyncio.Task | None = None
 
@@ -140,7 +141,7 @@ class ImmisStream:
                     raise BlinkError(
                         f"IMMIS TLS connection failed ({connection_failure(last_error)})"
                     ) from None
-                self.writer.write(auth_header(self.serial, self.client, self.connection))
+                self.writer.write(self._auth_header)
                 self.writer.write(HEADER.pack(0x0A, 0, 0))
                 await self.writer.drain()
                 self._keepalive_task = asyncio.create_task(self._keepalive())
