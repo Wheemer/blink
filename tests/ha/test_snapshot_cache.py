@@ -71,3 +71,56 @@ async def test_bad_video_cannot_create_a_snapshot(ffmpeg, tmp_path):
     path.write_bytes(b"bad video")
     with pytest.raises(BlinkError):
         await video_snapshot(ffmpeg, path)
+
+
+async def test_bad_snapshot_cache_entry_does_not_hide_valid_images():
+    store = AsyncMock()
+    store.async_load.return_value = None
+    cache = SnapshotCache(store, True)
+    now = datetime(2026, 10, 24, 12, tzinfo=UTC)
+    await cache.update("front", "blink", b"valid Blink snapshot", now)
+    await cache.update("back", "blink", b"other camera", now)
+    store.async_load.return_value = {
+        **cache.records,
+        "front": {
+            **cache.records["front"],
+            "derived": {
+                "captured_at": (now + timedelta(seconds=10)).isoformat(),
+                "cached_at": now.isoformat(),
+                "image": "not base64!",
+            },
+        },
+        "broken": {"blink": {"captured_at": None}},
+        "wrong-shape": [],
+    }
+    await cache.load()
+    assert cache.images == {"front": b"valid Blink snapshot", "back": b"other camera"}
+    assert set(cache.records) == {"front", "back"}
+    assert set(cache.records["front"]) == {"blink"}
+    await cache.update("front", "derived", b"recovered", now + timedelta(seconds=15))
+    assert cache.images["front"] == b"recovered"
+
+
+async def test_snapshot_is_published_only_after_save():
+    store = AsyncMock()
+    cache = SnapshotCache(store, True)
+    now = datetime(2026, 10, 24, 12, tzinfo=UTC)
+    await cache.update("front", "blink", b"previous", now, "a")
+    original = cache.records
+    original_cached_at = cache.timestamps["front"]
+
+    async def fail(_records):
+        assert cache.images["front"] == b"previous"
+        raise OSError("disk full")
+
+    store.async_save.side_effect = fail
+    with pytest.raises(OSError, match="disk full"):
+        await cache.update("front", "blink", b"new", now + timedelta(seconds=1), "b")
+    assert cache.records is original
+    assert cache.records["front"]["blink"]["reference"] == "a"
+    assert cache.timestamps["front"] == original_cached_at
+    assert cache.images["front"] == b"previous"
+
+    store.async_save.side_effect = None
+    await cache.update("front", "blink", b"new", now + timedelta(seconds=1), "b")
+    assert cache.images["front"] == b"new"

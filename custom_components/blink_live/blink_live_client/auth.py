@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import math
 import secrets
 import time
 import uuid
@@ -70,6 +71,7 @@ class Auth:
                 f"{parsed.scheme}://{parsed.netloc}{parsed.path}" == REDIRECT
                 and not parsed.fragment
                 and len(query.get("state", [])) == 1
+                and query["state"][0].isascii()
                 and secrets.compare_digest(query["state"][0], pending[0])
                 and len(query.get("code", [])) == 1
                 and bool(query["code"][0])
@@ -92,9 +94,15 @@ class Auth:
     async def token(self, rejected: str | None = None) -> str:
         async with self._lock:
             token = self.state.get("access_token")
-            if token and self.state.get("expires_at", 0) > time.time() + 60:
-                if rejected is None or rejected != token:
-                    return token
+            try:
+                expires_at = float(self.state.get("expires_at", 0))
+            except (TypeError, ValueError, OverflowError):
+                expires_at = 0
+            if (
+                isinstance(token, str) and token and math.isfinite(expires_at)
+                and expires_at > time.time() + 60 and rejected != token
+            ):
+                return token
             if not self.state.get("refresh_token"):
                 raise AuthError("Sign in to Blink Live")
             await self._exchange(

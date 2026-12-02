@@ -51,6 +51,7 @@ async def test_hosted_pkce_and_rotating_tokens(server, monkeypatch, memory):
     "query",
     [
         "code=x&state=wrong",
+        "code=x&state=%C3%A9",
         "code=x&state={state}&state={state}",
         "code=x&code=y&state={state}",
         "error=denied&state={state}",
@@ -109,3 +110,16 @@ async def test_atomic_owner_only_state(tmp_path):
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
     assert list(path.parent.iterdir()) == [path]
+
+@pytest.mark.parametrize("expires_at", [None, "invalid", float("inf")])
+async def test_invalid_saved_expiry_refreshes_credentials(server, monkeypatch, expires_at):
+    async def handler(request):
+        assert (await request.post())["refresh_token"] == "refresh"
+        return web.json_response({"access_token": "new", "expires_in": 3600})
+
+    monkeypatch.setattr("blink_live_client.auth.OAUTH_ROOT", await server(handler))
+    async with aiohttp.ClientSession() as session:
+        auth = Auth(session, {
+            "access_token": "old", "refresh_token": "refresh", "expires_at": expires_at,
+        })
+        assert await auth.token() == "new"

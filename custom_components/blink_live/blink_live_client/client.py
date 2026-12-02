@@ -28,6 +28,20 @@ def remote_id(value) -> str:
     return text
 
 
+def command_succeeded(response: dict) -> bool | None:
+    """Return the terminal verdict, or None while the supervisor is still working."""
+    status = response.get("status")
+    if status == "failed":
+        return False
+    if status == "complete":
+        return True
+    if response.get("complete") is not True:
+        return None
+    # Blink's SupervisorKommand defines terminal success as complete with status 0.
+    # Older/abbreviated responses can omit status altogether.
+    return status is None or (type(status) is int and status == 0) or status == "0"
+
+
 def alphanumeric(value: str) -> str:
     return "".join(c for c in value if c.isalnum()).lower()
 
@@ -258,6 +272,15 @@ class BlinkClient:
         data = await self.request("GET", f"/api/v4/accounts/{self.account_id}/homescreen")
         if self.observer:
             self.observer("homescreen", data)
+        def rows(group):
+            value = data.get(group)
+            if value is None:
+                return []
+            if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+                _LOGGER.warning("Blink discovery returned an invalid %s list", group)
+                raise BlinkError(f"Invalid Blink discovery {group} list")
+            return value
+
         devices = {}
         networks = {
             int(remote_id(row["id"])): Network(
@@ -265,10 +288,10 @@ class BlinkClient:
                 str(row.get("name", f"System {row['id']}")),
                 row.get("armed") if type(row.get("armed")) is bool else None,
             )
-            for row in data.get("networks", [])
+            for row in rows("networks")
         }
         for group, kind in (("cameras", "camera"), ("doorbells", "doorbell"), ("owls", "owl")):
-            for row in data.get(group, []):
+            for row in rows(group):
                 device = Device(
                     id=int(remote_id(row["id"])),
                     network_id=int(remote_id(row["network_id"])),
@@ -277,6 +300,7 @@ class BlinkClient:
                     serial=str(row.get("serial", "")),
                     model=str(row.get("type", kind)),
                     thumbnail=row.get("thumbnail"),
+                    thumbnail_timestamp=row.get("thumbnail_timestamp"),
                     # Disabling motion must not make a connected camera unavailable.
                     online=row.get("status") != "offline",
                     motion_enabled=row.get("enabled") if type(row.get("enabled")) is bool else None,
@@ -287,17 +311,18 @@ class BlinkClient:
                     ),
                 )
                 devices[device.key] = device
-        self.devices = devices
-        self.networks = networks
-        self.modules = {
-            int(row["id"]): SyncModule(
+        modules = {
+            int(remote_id(row["id"])): SyncModule(
                 int(remote_id(row["id"])),
                 int(remote_id(row["network_id"])),
                 str(row.get("name", "Sync Module")),
                 row.get("local_storage_status") == "active",
             )
-            for row in data.get("sync_modules", [])
+            for row in rows("sync_modules")
         }
+        self.devices = devices
+        self.networks = networks
+        self.modules = modules
 
     async def set_network_armed(self, network_id: int, armed: bool) -> None:
         """Arm/disarm one Blink system, waiting for command and observed state."""
@@ -412,7 +437,7 @@ class BlinkClient:
         """Explicitly wake one camera for a thumbnail, then download it.
 
         A conflict is an error, never a successful capture of an old thumbnail.
-        Without a command ID we require a changed image reference before returning.
+        A stable URL needs a newer capture marker when Blink supplies that marker.
         """
         async with self._device_command_lock, asyncio.timeout(120):
             current = self.devices.get(device.key)
@@ -438,7 +463,14 @@ class BlinkClient:
                 if observed is None:
                     raise BlinkError("Camera disappeared during snapshot capture")
                 thumbnail = self.thumbnail_path(observed)
-                if thumbnail and (command_id is not None or thumbnail != original):
+                before = current.thumbnail_timestamp
+                after = observed.thumbnail_timestamp
+                timestamp_changed = after not in (None, "", 0, "0") and str(after) != str(before)
+                has_timestamp = before not in (None, "", 0, "0")
+                if thumbnail and (
+                    thumbnail != original or timestamp_changed
+                    or (command_id is not None and not has_timestamp)
+                ):
                     try:
                         image = await self.resource(thumbnail, 4 * 1024 * 1024)
                     except ApiError as error:
@@ -462,8 +494,6 @@ class BlinkClient:
     async def liveview(self, device: Device) -> dict:
         if not device.online:
             raise BlinkError("Camera is offline")
-        if not device.serial:
-            raise BlinkError("Camera has no serial number; IMMIS is unavailable")
         version = "v6" if device.kind == "camera" else "v2"
         group = {"camera": "cameras", "owl": "owls", "doorbell": "doorbells"}[device.kind]
         return await self.request(
@@ -480,14 +510,22 @@ class BlinkClient:
             f"{remote_id(network_id)}/commands/{remote_id(command_id)}",
         )
 
+    async def finish_liveview(self, network_id: int, command_id: int) -> None:
+        await self.request(
+            "POST",
+            f"/accounts/{self.account_id}/networks/{remote_id(network_id)}"
+            f"/commands/{remote_id(command_id)}/done",
+        )
+
     async def wait_command(self, network_id: int, command_id: int) -> None:
         _LOGGER.debug("Blink hub command: waiting for completion")
         async with asyncio.timeout(90):
             while True:
                 status = await self.command(network_id, command_id)
-                if status.get("status") == "failed":
+                succeeded = command_succeeded(status)
+                if succeeded is False:
                     raise BlinkError("Blink command failed")
-                if status.get("complete") or status.get("status") == "complete":
+                if succeeded is True:
                     _LOGGER.debug("Blink hub command: completed")
                     return
                 await asyncio.sleep(min(10, max(1, float(status.get("polling_interval", 2)))))
@@ -640,15 +678,26 @@ class BlinkClient:
                 if row.get("deleted") or not row.get("media"):
                     continue
                 network = int(remote_id(row["network_id"]))
-                device_id = row.get("camera_id", row.get("device_id", row.get("deviceId")))
+                device_id = row.get("camera_id")
+                if device_id is None:
+                    device_id = row.get("device_id")
+                if device_id is None:
+                    device_id = row.get("deviceId")
                 camera_id = int(remote_id(device_id))
                 candidates = [
                     d
                     for d in self.devices.values()
                     if d.network_id == network and d.id == camera_id
                 ]
-                if row.get("device_type"):
-                    candidates = [d for d in candidates if d.kind == row["device_type"]]
+                device_type = row.get("device_type")
+                if device_type:
+                    if not isinstance(device_type, str):
+                        raise BlinkError("Invalid cloud recording device type")
+                    device_type = device_type.strip().casefold()
+                    family_matches = [d for d in candidates if d.kind == device_type]
+                    candidates = family_matches or [
+                        d for d in candidates if d.model.casefold() == device_type
+                    ]
                 if len(candidates) != 1:
                     continue
                 created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))

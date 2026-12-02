@@ -569,3 +569,16 @@ async def test_archive_http_requires_auth(
     assert response.status == (200 if authenticated else 401)
     if authenticated:
         assert await response.read() == path.read_bytes()
+
+
+async def test_reauth_can_start_for_old_entry_without_hardware_id(hass, client):
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="1", data={"account_id": 1})
+    entry.add_to_hass(hass)
+    with patch("custom_components.blink_live.config_flow.BlinkClient", return_value=client) as make:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": "reauth", "entry_id": entry.entry_id},
+            data=entry.data,
+        )
+        assert result["type"] == FlowResultType.FORM
+        assert make.call_args.args[1] == {}

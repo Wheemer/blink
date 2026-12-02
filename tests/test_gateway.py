@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -91,7 +92,14 @@ async def test_shared_session_and_cleanup(device, monkeypatch):
 
 async def test_real_ffmpeg_audio_and_video_pipeline(device, ffmpeg, transport_stream, monkeypatch):
     client = type("Client", (), {"devices": {device.key: device}})()
-    client.liveview = AsyncMock(return_value={"server": "fixture"})
+    client.liveview = AsyncMock(
+        return_value={
+            "server": "fixture", "command_id": 42, "is_mclv": False,
+            "liveview_token": "gateway-test-token",
+        }
+    )
+    client.command = AsyncMock(return_value={"complete": False})
+    client.finish_liveview = AsyncMock()
     diagnostics = bytearray()
     processes = []
 
@@ -104,8 +112,8 @@ async def test_real_ffmpeg_audio_and_video_pipeline(device, ffmpeg, transport_st
     monkeypatch.setattr(LiveSession, "_stderr", capture_stderr)
 
     class Transport:
-        def __init__(self, *args):
-            pass
+        def __init__(self, endpoint, serial, token):
+            assert (endpoint, serial, token) == ("fixture", device.serial, "gateway-test-token")
 
         async def __aenter__(self):
             return self
@@ -133,11 +141,13 @@ async def test_real_ffmpeg_audio_and_video_pipeline(device, ffmpeg, transport_st
                 )
                 captured.extend(chunk)
         session = gateway._sessions[device.key]
+        assert session.first_input_seconds is not None
         assert session.first_media_seconds is not None
         assert client.liveview.await_count == 1
     finally:
         await stream.aclose()
         await gateway.close()
+    client.finish_liveview.assert_awaited_once_with(device.network_id, 42)
     # Decode both outputs independently; invalid MPEG-TS or absent audio must fail the test.
     for mapping in ("0:v:0", "0:a:0"):
         result = await asyncio.create_subprocess_exec(
@@ -267,3 +277,202 @@ async def test_slow_viewer_cannot_block_other_viewers(device):
     assert slow not in session.consumers
     assert await slow.get() is None
     assert [await fast.get() for _ in range(3)] == [b"1", b"2", b"3"]
+
+@pytest.mark.parametrize(
+    ("first_input", "diagnostic"),
+    [(None, "transport delivered no video"), (0.5, "normalizer stalled after receiving")],
+)
+async def test_read_timeout_reports_whether_video_arrived(device, first_input, diagnostic):
+    session = LiveSession(None, device, "ffmpeg", 60)
+    session.first_input_seconds = first_input
+    process = MagicMock()
+    process.stdout.read = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(BlinkError, match=diagnostic):
+        await session._read(process)
+
+
+@pytest.mark.parametrize("parent_done", [True, False])
+async def test_stalled_shared_session_reopens_only_after_parent_ends(
+    device, monkeypatch, parent_done
+):
+    first = {"server": "fixture", "is_mclv": True, "parent_command_id": 42}
+    fresh = {"server": "replacement"}
+    client = MagicMock()
+    client.liveview = AsyncMock(side_effect=[first, fresh])
+    client.command = AsyncMock(return_value={"complete": parent_done})
+    session = LiveSession(client, device, "unused", 60)
+    error = ExceptionGroup("workers", [BlinkError("Blink transport delivered no video packets")])
+    play = AsyncMock(side_effect=[error, None])
+    monkeypatch.setattr(session, "_play", play)
+    monkeypatch.setattr("blink_live_client.gateway.asyncio.sleep", AsyncMock())
+
+    await session.run()
+
+    assert client.command.await_args.args == (device.network_id, 42)
+    assert client.liveview.await_count == (2 if parent_done else 1)
+    assert play.await_args.args == ((fresh,) if parent_done else (first,))
+
+
+async def test_rtsps_gateway_decodes_video(device, ffmpeg, transport_stream, monkeypatch):
+    from blink_live_client.rtsps import RtspsStream
+
+    device = replace(device, serial="")
+    endpoint = "rtsps://video.immedia-semi.com/session?ticket=test"
+    reader = asyncio.StreamReader()
+    requests = []
+    video = transport_stream[: len(transport_stream) // 188 * 188]
+
+    def interleaved(channel, payload):
+        return b"$" + bytes([channel]) + len(payload).to_bytes(2, "big") + payload
+
+    def rtp(payload):
+        return interleaved(0, b"\x80\x21" + bytes(10) + payload)
+
+    class RelayWriter:
+        def write(self, req):
+            method, target, _ = req.decode().splitlines()[0].split()
+            requests.append((method, target))
+            if method == "DESCRIBE":
+                body = b"m=video 0 RTP/AVP 33\r\na=control:track1\r\n"
+            else:
+                body = b""
+            # Blink repeats CSeq and omits both Session and Transport on SETUP.
+            reader.feed_data(
+                f"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                + body
+            )
+            if method == "SETUP":
+                reader.feed_data(rtp(video[:1316]))
+            if method == "PLAY":
+                reader.feed_data(interleaved(1, b"RTCP"))
+                for start in range(1316, len(video), 1316):
+                    reader.feed_data(rtp(video[start : start + 1316]))
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            reader.feed_eof()
+
+        async def wait_closed(self):
+            pass
+
+    async def connect(self):
+        return reader, RelayWriter()
+
+    monkeypatch.setattr(RtspsStream, "_connect", connect)
+    client = MagicMock()
+    client.liveview = AsyncMock(return_value={"server": endpoint})
+    gateway = StreamGateway(client, ffmpeg, duration=10)
+    stream = gateway.subscribe(device)
+    captured = bytearray()
+    try:
+        async with asyncio.timeout(8):
+            while len(captured) < 100_000:
+                chunk = await anext(stream, None)
+                assert chunk
+                captured.extend(chunk)
+    finally:
+        await stream.aclose()
+        await gateway.close()
+    methods = [method for method, _ in requests]
+    assert methods == ["OPTIONS", "DESCRIBE", "SETUP", "PLAY", "TEARDOWN"]
+    assert requests[2][1] == "rtsps://video.immedia-semi.com/session/track1?ticket=test"
+    decoder = await asyncio.create_subprocess_exec(
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+        "-map", "0:v:0", "-frames:v", "1", "-f", "framemd5", "-",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    frames, stderr = await decoder.communicate(bytes(captured))
+    assert decoder.returncode == 0, stderr.decode(errors="replace")
+    assert any(line.startswith(b"0,") for line in frames.splitlines())
+
+
+def test_rtsps_rejects_local_targets_and_foreign_tracks():
+    from blink_live_client.rtsps import RtspsStream
+
+    with pytest.raises(BlinkError, match="invalid Blink RTSPS endpoint"):
+        RtspsStream("rtsps://127.0.0.1/private")
+    stream = RtspsStream("rtsps://video.immedia-semi.com/session")
+    with pytest.raises(BlinkError, match="cross-origin"):
+        stream._track(b"m=video 0 RTP/AVP 33\r\na=control:rtsps://other.immedia-semi.com/track")
+
+
+async def test_gateway_startup_wait_tracks_shared_session_budget(device, monkeypatch):
+    client = SimpleNamespace(devices={device.key: device})
+    gateway = StreamGateway(client, duration=60)
+    await gateway.start()
+
+    async def stalled(_device):
+        if False:
+            yield b""
+        await asyncio.Event().wait()
+
+    wait_budgets = []
+    real_timeout = asyncio.timeout
+
+    def timeout(seconds):
+        wait_budgets.append(seconds)
+        return real_timeout(0)
+
+    monkeypatch.setattr(gateway, "subscribe", stalled)
+    try:
+        request = SimpleNamespace(
+            match_info={"token": gateway._token, "key": device.key}, method="GET"
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr("blink_live_client.gateway.asyncio.timeout", timeout)
+            with pytest.raises(aiohttp.web.HTTPServiceUnavailable):
+                await gateway._handle(request)
+        assert wait_budgets == [63]
+    finally:
+        await gateway.close()
+
+
+@pytest.mark.parametrize(
+    ("fields", "should_end"),
+    [
+        ({"is_mclv": False}, True),
+        ({"is_mclv": True, "parent_command_id": 77}, False),
+        ({"is_mclv": False, "parent_command_id": 77}, False),
+        ({}, False),
+    ],
+)
+async def test_failed_media_setup_releases_only_owned_command(
+    device, monkeypatch, fields, should_end
+):
+    class BrokenTransport:
+        async def __aenter__(self):
+            raise BlinkError("Fixture connection failure")
+
+        async def __aexit__(self, *_):
+            pass
+
+    monkeypatch.setattr("blink_live_client.gateway.ImmisStream", lambda *_: BrokenTransport())
+    client = SimpleNamespace(finish_liveview=AsyncMock())
+    session = LiveSession(client, device, "unused", 60)
+    with pytest.raises(BlinkError, match="Fixture connection failure"):
+        await session._play({"server": "fixture", "command_id": "42", **fields})
+    if should_end:
+        client.finish_liveview.assert_awaited_once_with(device.network_id, 42)
+    else:
+        client.finish_liveview.assert_not_awaited()
+
+
+async def test_blink_cloud_duration_expires_before_the_configured_limit(device, monkeypatch):
+    client = SimpleNamespace(liveview=AsyncMock(return_value={"duration": 1}))
+    session = LiveSession(client, device, "unused", 60)
+    stopped = asyncio.Event()
+
+    async def play(_response):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(session, "_play", play)
+    async with asyncio.timeout(3):
+        await session.run()
+    assert stopped.is_set()
+    assert session.failure == "Live view reached its duration limit"

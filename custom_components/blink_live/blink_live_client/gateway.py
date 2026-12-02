@@ -9,13 +9,16 @@ from collections.abc import AsyncIterator, Callable
 
 from aiohttp import web
 
-from .client import BlinkClient
+from .client import BlinkClient, command_succeeded, remote_id
 from .errors import BlinkError
 from .immis import ImmisStream
 from .models import Device
+from .rtsps import RtspsStream
 
 _LOGGER = logging.getLogger(__name__)
 CHUNK = 32 * 1024
+MAX_STARTUP_WAIT = 65
+SESSION_CLEANUP_GRACE = 3
 QUEUE_CHUNKS = 64  # At most 2 MiB per consumer; never block every viewer for a slow one.
 
 
@@ -46,6 +49,7 @@ class LiveSession:
         self.ffmpeg, self.duration = ffmpeg, duration
         self.consumers: set[asyncio.Queue] = set()
         self.started = time.monotonic()
+        self.first_input_seconds: float | None = None
         self.first_media_seconds: float | None = None
         self.failure: str | None = None
         self.task: asyncio.Task | None = None
@@ -70,9 +74,11 @@ class LiveSession:
             queue.get_nowait()
         queue.put_nowait(None)
 
-    async def _feed(self, transport: ImmisStream, process) -> None:
+    async def _feed(self, transport: ImmisStream | RtspsStream, process) -> None:
         try:
             async for payload in transport.packets():
+                if self.first_input_seconds is None:
+                    self.first_input_seconds = time.monotonic() - self.started
                 process.stdin.write(payload)
                 async with asyncio.timeout(10):
                     await process.stdin.drain()
@@ -81,8 +87,13 @@ class LiveSession:
 
     async def _read(self, process) -> None:
         while True:
-            async with asyncio.timeout(25):
-                chunk = await process.stdout.read(CHUNK)
+            try:
+                async with asyncio.timeout(25):
+                    chunk = await process.stdout.read(CHUNK)
+            except TimeoutError:
+                if self.first_input_seconds is None:
+                    raise BlinkError("Blink transport delivered no video packets") from None
+                raise BlinkError("Media normalizer stalled after receiving Blink video") from None
             if not chunk:
                 raise BlinkError("Media normalizer stopped")
             if self.first_media_seconds is None:
@@ -102,94 +113,172 @@ class LiveSession:
     async def _monitor(self, command_id: int, interval: float) -> None:
         while True:
             status = await self.client.command(self.device.network_id, command_id)
-            if status.get("complete") or status.get("status") in ("complete", "failed"):
+            if command_succeeded(status) is not None:
                 raise BlinkError("Blink ended the live-view command")
             await asyncio.sleep(interval)
 
-    async def run(self) -> None:
+    async def _wait_for_parent_end(self, response: dict) -> bool:
+        # A parent can be shared with other viewers. Never terminate it here.
+        if response.get("is_mclv") is not True or not response.get("parent_command_id"):
+            return False
+        parent = int(remote_id(response["parent_command_id"]))
+        for attempt in range(3):
+            async with asyncio.timeout(3):
+                status = await self.client.command(self.device.network_id, parent)
+            if command_succeeded(status) is not None:
+                return True
+            if attempt < 2:
+                await asyncio.sleep(1)
+        return False
+
+    async def _release_liveview(self, response: dict) -> None:
+        # Only end a command explicitly identified as non-shared.
+        if response.get("is_mclv") is not False or response.get("parent_command_id"):
+            return
+        command_id = response.get("command_id", response.get("id"))
+        if not command_id:
+            return
+        try:
+            async with asyncio.timeout(3):
+                await self.client.finish_liveview(
+                    self.device.network_id, int(remote_id(command_id))
+                )
+        except (BlinkError, OSError, TimeoutError):
+            _LOGGER.debug("Blink live-view command cleanup could not be confirmed")
+
+    async def _play(self, response: dict) -> None:
+        server = response.get("server")
         process = None
+        try:
+            if not isinstance(server, str) or not server:
+                raise BlinkError("Blink returned no live-view media endpoint")
+            if server.startswith("rtsps://"):
+                transport = RtspsStream(server)
+            else:
+                token = response.get("liveview_token")
+                if token is not None and not isinstance(token, str):
+                    raise BlinkError("Blink returned an invalid live-view token")
+                transport = ImmisStream(server, self.device.serial, token or "")
+            async with transport:
+                process = await asyncio.create_subprocess_exec(
+                    self.ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-fflags",
+                    "+genpts",
+                    "-probesize",
+                    "32768",
+                    "-analyzeduration",
+                    "1000000",
+                    "-f",
+                    "mpegts",
+                    "-i",
+                    "pipe:0",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0?",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                    "-ac",
+                    "1",
+                    "-mpegts_flags",
+                    "+resend_headers",
+                    "-pat_period",
+                    "0.1",
+                    "-flush_packets",
+                    "1",
+                    "-f",
+                    "mpegts",
+                    "pipe:1",
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self.process = process
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(self._watch_process(process))
+                    group.create_task(self._feed(transport, process))
+                    group.create_task(self._read(process))
+                    group.create_task(self._stderr(process))
+                    command_id = response.get("command_id", response.get("id"))
+                    if command_id:
+                        group.create_task(
+                            self._monitor(
+                                int(command_id),
+                                min(15, max(1, float(response.get("polling_interval", 5)))),
+                            )
+                        )
+        finally:
+            try:
+                if process:
+                    await stop_process(process)
+            finally:
+                await self._release_liveview(response)
+
+    async def _play_for_vendor_duration(self, response: dict) -> None:
+        # The configured duration still caps the whole request, including any reopen.
+        duration = response.get("duration")
+        if type(duration) is int and 0 < duration < self.duration:
+            async with asyncio.timeout(duration):
+                await self._play(response)
+        else:
+            await self._play(response)
+
+    async def run(self) -> None:
         try:
             self.active = True
             self._activity_changed()
             async with asyncio.timeout(self.duration):
                 response = await self.client.liveview(self.device)
-                async with ImmisStream(response["server"], self.device.serial) as transport:
-                    process = await asyncio.create_subprocess_exec(
-                        self.ffmpeg,
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-nostdin",
-                        "-fflags",
-                        "+genpts",
-                        "-probesize",
-                        "32768",
-                        "-analyzeduration",
-                        "1000000",
-                        "-f",
-                        "mpegts",
-                        "-i",
-                        "pipe:0",
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "0:a:0?",
-                        "-c:v",
-                        "copy",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "64k",
-                        "-ac",
-                        "1",
-                        "-mpegts_flags",
-                        "+resend_headers",
-                        "-pat_period",
-                        "0.1",
-                        "-flush_packets",
-                        "1",
-                        "-f",
-                        "mpegts",
-                        "pipe:1",
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
+                try:
+                    await self._play_for_vendor_duration(response)
+                except ExceptionGroup as error:
+                    stalled = self.first_input_seconds is None and any(
+                        isinstance(cause, BlinkError)
+                        and str(cause) in (
+                            "Blink transport delivered no video packets",
+                            "IMMIS stream ended or stalled",
+                            "Blink RTSPS stream ended or stalled",
+                        )
+                        for cause in error.exceptions
                     )
-                    self.process = process
-                    async with asyncio.TaskGroup() as group:
-                        group.create_task(self._watch_process(process))
-                        group.create_task(self._feed(transport, process))
-                        group.create_task(self._read(process))
-                        group.create_task(self._stderr(process))
-                        command_id = response.get("command_id", response.get("id"))
-                        if command_id:
-                            group.create_task(
-                                self._monitor(
-                                    int(command_id),
-                                    min(15, max(1, float(response.get("polling_interval", 5)))),
-                                )
-                            )
+                    if not stalled or not await self._wait_for_parent_end(response):
+                        raise
+                    _LOGGER.debug("Blink live-view parent ended; requesting a fresh session")
+                    await self._play_for_vendor_duration(await self.client.liveview(self.device))
         except asyncio.CancelledError:
             raise
         except TimeoutError:
             self.failure = "Live view reached its duration limit"
         except BlinkError as error:
             self.failure = str(error)
+        except ExceptionGroup as error:
+            # These messages are fixed locally and safe to expose without raw media URLs.
+            stall_reasons = {
+                "Blink transport delivered no video packets",
+                "Media normalizer stalled after receiving Blink video",
+            }
+            self.failure = next(
+                (str(cause) for cause in error.exceptions
+                 if isinstance(cause, BlinkError) and str(cause) in stall_reasons),
+                "Live view ended, failed, or reached its duration limit",
+            )
+            _LOGGER.debug("Blink live-view worker stopped: %s", self.failure)
         except Exception as error:
-            # Exception messages can contain signed media URLs.
             self.failure = "Live view ended, failed, or reached its duration limit"
-            causes = error.exceptions if isinstance(error, ExceptionGroup) else (error,)
-            _LOGGER.debug("Blink live-view session ended: %s",
-                          ", ".join(type(cause).__name__ for cause in causes))
+            _LOGGER.debug("Blink live-view session ended: %s", type(error).__name__)
         finally:
-            try:
-                if process:
-                    await stop_process(process)
-            finally:
-                self.active = False
-                self._activity_changed()
-                for queue in tuple(self.consumers):
-                    self.finish(queue)
+            self.active = False
+            self._activity_changed()
+            for queue in tuple(self.consumers):
+                self.finish(queue)
 
 
 class StreamGateway:
@@ -291,7 +380,9 @@ class StreamGateway:
             raise web.HTTPMethodNotAllowed(request.method, ["GET"])
         stream = self.subscribe(device)
         try:
-            async with asyncio.timeout(35):
+            # Leave time for a stalled shared session to reopen, within the session budget.
+            startup_wait = min(MAX_STARTUP_WAIT, self.duration + SESSION_CLEANUP_GRACE)
+            async with asyncio.timeout(startup_wait):
                 first = await anext(stream)
             response = web.StreamResponse(
                 headers={

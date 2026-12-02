@@ -193,3 +193,20 @@ async def test_cloud_atomic_download_failure_and_local_only_retention(clip, memo
         await recordings.download(cloud.key)
     assert list(tmp_path.iterdir()) == []
     assert memory.events == []
+
+
+async def test_cloud_clip_hardware_type_with_nullable_camera_id(device):
+    owl = replace(device, kind="owl", model="hawk")
+    other = replace(device, network_id=9, kind="owl", model="hawk")
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, {"account_id": 1, "tier": "prod"})
+        client.devices = {d.key: d for d in (device, owl, other)}
+        client.request = AsyncMock(side_effect=[{"media": [
+            media_row(camera_id=None, device_id=3, device_type="HAWK"),
+            media_row(id=6, camera_id=None, deviceId=3, device_type="owl"),
+            media_row(id=7, device_type="unknown"),
+            media_row(id=8, device_type=None),
+            media_row(id=9, device_type="doorbell"),
+        ]}, {"media": []}])
+        clips = {clip.id: clip.camera_key for clip in await client.cloud_clips()}
+        assert clips == {"5": owl.key, "6": owl.key, "9": device.key}

@@ -87,7 +87,6 @@ class BlinkLiveCoordinator(DataUpdateCoordinator):
         self.snapshots = self.snapshot_cache.images
         self.snapshot_cached_at = self.snapshot_cache.timestamps
         self._derived_snapshot_lock = asyncio.Lock()
-        self._thumbnail_urls: dict[str, str] = {}
         self._snapshot_locks: dict[str, asyncio.Lock] = {}
         self._failures = 0
         self.clip_error: str | None = None
@@ -190,11 +189,6 @@ class BlinkLiveCoordinator(DataUpdateCoordinator):
     async def initialize(self):
         _LOGGER.debug("Blink Live initialization: loading snapshot cache")
         await self.snapshot_cache.load()
-        self._thumbnail_urls = {
-            key: records["blink"]["reference"]
-            for key, records in self.snapshot_cache.records.items()
-            if "blink" in records
-        }
         try:
             _LOGGER.debug("Blink Live initialization: connecting and discovering devices")
             await self.client.initialize()
@@ -480,15 +474,22 @@ class BlinkLiveCoordinator(DataUpdateCoordinator):
                     continue
                 try:
                     url = self.client.thumbnail_path(device)
-                    if not url or self._thumbnail_urls.get(device.key) == url:
+                    marker = str(device.thumbnail_timestamp or "")
+                    previous = self.snapshot_cache.records.get(device.key, {}).get("blink", {})
+                    if not url or (
+                        previous.get("reference") == url
+                        and previous.get("capture_marker", "") == marker
+                    ):
                         continue
                     captured_at = thumbnail_time(device.thumbnail, dt_util.utcnow())
+                    captured_at = thumbnail_time(marker, captured_at)
+                    if previous and capture_time(previous["captured_at"]) > captured_at:
+                        continue
                     image = await self.client.resource(url, 4 * 1024 * 1024)
                     if image.startswith(b"\xff\xd8"):
                         await self.snapshot_cache.update(
-                            device.key, "blink", image, captured_at, url
+                            device.key, "blink", image, captured_at, url, marker
                         )
-                        self._thumbnail_urls[device.key] = url
                 except AuthError:
                     raise
                 except BlinkError:
@@ -503,8 +504,9 @@ class BlinkLiveCoordinator(DataUpdateCoordinator):
             image = await self.client.capture_snapshot(device)
             observed = self.client.devices.get(camera_key, device)
             url = self.client.thumbnail_path(observed)
-            await self.snapshot_cache.update(camera_key, "blink", image, captured_at, url)
-            self._thumbnail_urls[camera_key] = url
+            marker = str(observed.thumbnail_timestamp or "")
+            captured_at = thumbnail_time(marker, captured_at)
+            await self.snapshot_cache.update(camera_key, "blink", image, captured_at, url, marker)
             self.async_set_updated_data(dict(self.client.devices))
 
     async def close(self):

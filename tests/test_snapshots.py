@@ -125,3 +125,25 @@ async def test_completed_command_can_refresh_a_stable_image_url(device):
         client.resource = AsyncMock(return_value=b"\xff\xd8fresh")
         assert await client.capture_snapshot(device) == b"\xff\xd8fresh"
         client.resource.assert_awaited_once()
+
+
+@pytest.mark.parametrize("command_id", [None, 9])
+async def test_stable_url_waits_for_new_capture_timestamp(command_id, device, monkeypatch):
+    old = replace(device, thumbnail="/stable/thumbnail.jpg", thumbnail_timestamp="100")
+    fresh = replace(old, thumbnail_timestamp="101")
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, {"account_id": 1, "tier": "prod"})
+        client.devices = {old.key: old}
+        client.request = AsyncMock(return_value={"id": command_id} if command_id else {})
+        client.wait_command = AsyncMock()
+        frames = iter([old, replace(old, thumbnail_timestamp=100), fresh])
+
+        async def discover():
+            client.devices[old.key] = next(frames)
+
+        client.discover = AsyncMock(side_effect=discover)
+        client.resource = AsyncMock(return_value=b"\xff\xd8fresh")
+        monkeypatch.setattr("blink_live_client.client.asyncio.sleep", AsyncMock())
+        assert await client.capture_snapshot(old) == b"\xff\xd8fresh"
+        assert client.discover.await_count == 3
+        client.resource.assert_awaited_once()
